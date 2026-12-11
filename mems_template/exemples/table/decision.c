@@ -24,7 +24,7 @@ static uint32_t now_ms;
 static void print_menu(void)
 {
     uart_puts("\r\n=====================================\r\n");
-    uart_puts("  LA TABLE QUI ECOUTE - reconnaissance\r\n");
+    uart_puts("  LA TABLE QUI ECOUTE  - reconnaissance\r\n");
     uart_puts("=====================================\r\n");
     uart_puts("  Classes de la librairie : ");
     for (int k = 0; k < mems_ai_class_count(); k++) {
@@ -103,3 +103,4 @@ void decision_on_key(int c)
         uart_puts(")\r\n");
     }
 }
+ 
