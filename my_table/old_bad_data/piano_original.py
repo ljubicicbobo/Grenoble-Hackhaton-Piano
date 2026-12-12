@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""
+piano.py - La table qui écoute : une note par zone tapée (démo, fenêtre tkinter).
+
+Lit les lignes « TAPE zone3 95%  (…) » que la carte envoie en mode reconnaissance (APP_MODE_NANOEDGE) et :
+  - allume la touche de la zone tapée (une case par zone, placées comme les gommettes sur la table) ;
+  - joue sa note : do, ré, mi, fa, sol, la (zone1 = do…) ;
+  - affiche la probabilité, l'historique des tapes et les messages de la carte.
+Les lignes « TAPE - … » (classe autre) et « TAPE ? … » (zone pas reconnue) ne jouent rien.
+
+Utilisation (depuis le dossier de votre projet) :
+    python tools/piano.py                        # carte réelle, touches en rangée : 1 2 3 4
+    python tools/piano.py --grille "4 1, 3 2"    # touches placées comme les gommettes (2 rangées)
+    python tools/piano.py --demo                 # sans carte : des tapes au hasard
+    python tools/piano.py --console              # sans fenêtre : une ligne par tape dans le terminal
+
+Fermer d'abord PuTTY ou l'outil de collecte : un seul programme à la fois sur le port.
+Son : winsound (Windows) ; sous Linux, aplay ou paplay s'ils sont installés ; sinon, la note est affichée.
+Dépendance : pip install pyserial  (tkinter est fourni avec Python sous Windows)
+"""
+import argparse
+import io
+import math
+import os
+import queue
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+
+try:
+    import serial
+    import serial.tools.list_ports
+except ImportError:          # le mode --demo fonctionne sans pyserial
+    serial = None
+
+# Une note par zone, dans l'ordre (zone1 = do…), en Hz. Les classes sont repérées par leur nom.
+NOTES = [("do", 523), ("ré", 587), ("mi", 659), ("fa", 698), ("sol", 784), ("la", 880)]
+DUREE_MS = 220
+BAUDS = ["115200", "230400", "460800", "921600"]
+HISTORY = 24                 # tapes gardées dans l'historique
+
+LINE = re.compile(r"^TAPE\s+(\S+)\s+(\d+)%")
+ALL = re.compile(r"\(([^()]*\d+%[^()]*)\)\s*$")
+
+BG_CELL = "#1e2127"
+BG = "#2b2f36"
+FG = "#e6e6e6"
+MUTED = "#9aa0a6"
+ACCENT = "#4fc3f7"
+REC = "#ef5350"
+WARN = "#ffb74d"
+OKC = "#81c784"
+IDLE = "#3a3f47"
+KEYS = ["#e53935", "#fb8c00", "#fdd835", "#43a047", "#1e88e5", "#8e24aa"]   # une couleur par note
+
+
+# --------------------------------------------------------------------------- #
+# Lecture des lignes de la carte                                              #
+# --------------------------------------------------------------------------- #
+def parse_line(line):
+    """« TAPE zone3 95% (…) » -> ("zone3", 95) ; None pour tout le reste (autre, pas reconnue, messages)."""
+    m = LINE.match(line.strip())
+    if not m or m.group(1) in ("-", "?"):
+        return None
+    return m.group(1), int(m.group(2))
+
+
+def parse_tap(line):
+    """Toute ligne « TAPE … » -> dict(kind = 'zone' | 'autre' | 'doute', zone, pct, probs) ; sinon None."""
+    line = line.strip()
+    if not line.startswith("TAPE"):
+        return None
+    probs = {}
+    m = ALL.search(line)
+    if m:
+        for name, pct in re.findall(r"(\S+)\s+(\d+)%", m.group(1)):
+            probs[name] = int(pct)
+    hit = parse_line(line)
+    if hit:
+        return {"kind": "zone", "zone": hit[0], "pct": hit[1], "probs": probs}
+    if line.startswith("TAPE -"):
+        return {"kind": "autre", "zone": None, "pct": probs.get("autre"), "probs": probs}
+    m = re.match(r"^TAPE \? pas reconnue \((\S+) (\d+)%\)", line)
+    return {"kind": "doute", "zone": m.group(1) if m else None, "pct": int(m.group(2)) if m else None,
+            "probs": probs}
+
+
+def zone_index(zone):
+    """« zone3 » -> 2 ; None si le nom ne se termine pas par un numéro de zone connu."""
+    m = re.search(r"(\d+)$", zone or "")
+    if not m or not 1 <= int(m.group(1)) <= len(NOTES):
+        return None
+    return int(m.group(1)) - 1
+
+
+def note_for(zone):
+    """« zone3 » -> ("mi", 659) ; None si le nom ne se termine pas par un numéro de zone connu."""
+    k = zone_index(zone)
+    return None if k is None else NOTES[k]
+
+
+# --------------------------------------------------------------------------- #
+# Son                                                                         #
+# --------------------------------------------------------------------------- #
+_wav_cache = {}
+
+
+def _wav_file(freq):
+    if freq not in _wav_cache:
+        rate, n = 22050, int(22050 * DUREE_MS / 1000)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            fade = rate // 100
+            frames = b"".join(
+                struct.pack("<h", int(9000 * math.sin(2 * math.pi * freq * i / rate)
+                                      * min(1.0, i / fade, (n - i) / fade)))
+                for i in range(n))
+            w.writeframes(frames)
+        path = os.path.join(tempfile.gettempdir(), f"piano_{freq}.wav")
+        with open(path, "wb") as f:
+            f.write(buf.getvalue())
+        _wav_cache[freq] = path
+    return _wav_cache[freq]
+
+
+def play(freq, wait=False):
+    """Joue la note sans bloquer l'interface (wait=True : bloque, pour la console)."""
+    try:
+        import winsound
+        if wait:
+            winsound.Beep(freq, DUREE_MS)
+        else:
+            threading.Thread(target=winsound.Beep, args=(freq, DUREE_MS), daemon=True).start()
+        return
+    except ImportError:
+        pass
+    player = shutil.which("paplay") or shutil.which("aplay")
+    if player:
+        try:
+            p = subprocess.Popen([player, _wav_file(freq)], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+            if wait:
+                p.wait()
+            return
+        except OSError:
+            pass
+    if wait:
+        time.sleep(DUREE_MS / 1000)
+
+
+# --------------------------------------------------------------------------- #
+# Sources de données                                                          #
+# --------------------------------------------------------------------------- #
+class SerialSource(threading.Thread):
+    def __init__(self, port, baud, out_q):
+        super().__init__(daemon=True)
+        self.port, self.baud, self.q = port, baud, out_q
+        self.stop_evt = threading.Event()
+
+    def run(self):
+        ser = None
+        for attempt in range(10):     # Windows : "Accès refusé" tant qu'un autre programme tient le port
+            try:
+                ser = serial.Serial(self.port, self.baud, timeout=0.2)
+                break
+            except serial.SerialException as e:
+                busy = any(s in str(e) for s in ("PermissionError", "Acc", "denied", "busy"))
+                if not busy or attempt == 9 or self.stop_evt.is_set():
+                    msg = f"Ouverture de {self.port} impossible : {e}"
+                    if busy:
+                        msg += ("\n→ Le port est déjà utilisé par un autre programme : ferme PuTTY, "
+                                "l'outil de collecte ou la console série de STM32CubeIDE.")
+                    self.q.put(("error", msg))
+                    return
+                time.sleep(0.2)
+        self.q.put(("connected", f"{self.port} @ {self.baud} bauds"))
+        try:
+            while not self.stop_evt.is_set():
+                raw = ser.readline()
+                if raw:
+                    self.q.put(("line", raw.decode("ascii", errors="ignore")))
+        except Exception as e:  # noqa: BLE001
+            self.q.put(("error", f"Liaison série perdue : {e}"))
+        finally:
+            ser.close()
+
+    def stop(self):
+        self.stop_evt.set()
+
+
+class DemoSource(threading.Thread):
+    """Simule la carte : des tapes au hasard, parfois « autre » ou une zone pas reconnue."""
+
+    def __init__(self, out_q):
+        super().__init__(daemon=True)
+        self.q = out_q
+        self.stop_evt = threading.Event()
+
+    def run(self):
+        self.q.put(("connected", "DÉMO (tapes simulées)"))
+        self.q.put(("line", "# Piano : mode DEMO (tapes simulees)\n"))
+        names = ["zone1", "zone2", "zone3", "zone4", "autre"]
+        while not self.stop_evt.is_set():
+            k = random.randint(0, 4)
+            p = [random.randint(0, 5) for _ in names]
+            p[k] = 0
+            p[k] = max(0, 100 - sum(p))
+            detail = " ".join(f"{n} {v}%" for n, v in zip(names, p))
+            if names[k] == "autre":
+                line = f"TAPE - (autre chose)   ({detail})"
+            elif p[k] < 60:
+                line = f"TAPE ? pas reconnue ({names[k]} {p[k]}%)   ({detail})"
+            else:
+                line = f"TAPE {names[k]} {p[k]}%   ({detail})"
+            self.q.put(("line", line + "\n"))
+            for _ in range(random.randint(6, 14)):
+                if self.stop_evt.is_set():
+                    return
+                time.sleep(0.1)
+
+    def stop(self):
+        self.stop_evt.set()
+
+
+# --------------------------------------------------------------------------- #
+# Interface                                                                   #
+# --------------------------------------------------------------------------- #
+def parse_grid(text):
+    """« 4 1, 3 2 » -> [[4, 1], [3, 2]] (numéros de zones, rangées séparées par des virgules)."""
+    rows = [[int(t) for t in r.split()] for r in text.split(",") if r.strip()]
+    if not rows or any(not 1 <= z <= len(NOTES) for r in rows for z in r):
+        raise argparse.ArgumentTypeError(f"--grille : des numéros de zones de 1 à {len(NOTES)}, "
+                                         "rangées séparées par des virgules, par exemple \"4 1, 3 2\"")
+    return rows
+
+
+def run_gui(demo=False, grid=None):
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    grid = grid or [[1, 2, 3, 4]]
+
+    class App(tk.Tk):
+        PAD = 150                 # côté d'une touche (px)
+
+        def __init__(self):
+            super().__init__()
+            self.title("La table qui écoute · piano NanoEdge AI")
+            self.configure(bg=BG)
+            self.minsize(900, 560)
+            self.q = queue.Queue()
+            self.source = None
+            self.flash = {}           # zone -> instant où la touche s'éteint
+            self.history = []
+            self.counts = {"zone": 0, "autre": 0, "doute": 0}
+            self._style()
+            self._build()
+            self.refresh_ports()
+            self._poll_id = self.after(30, self.poll)
+            self.protocol("WM_DELETE_WINDOW", self.on_close)
+            if demo:
+                self.connect()
+
+        def _style(self):
+            s = ttk.Style(self)
+            s.theme_use("clam")
+            s.configure(".", background=BG, foreground=FG, fieldbackground="#3a3f47")
+            s.configure("TLabelframe", background=BG, foreground=MUTED, bordercolor="#444a53")
+            s.configure("TLabelframe.Label", background=BG, foreground=MUTED)
+            s.configure("TButton", background="#3a3f47", foreground=FG, bordercolor="#444a53", padding=6)
+            s.map("TButton", background=[("active", "#4a505a"), ("disabled", "#30343b")],
+                  foreground=[("disabled", "#6b7078")])
+            s.configure("Accent.TButton", background="#1f6f8b")
+            s.map("Accent.TButton", background=[("active", "#2a87a8")])
+            s.map("TCombobox", fieldbackground=[("readonly", "#3a3f47")], foreground=[("readonly", FG)],
+                  selectbackground=[("readonly", "#3a3f47")], selectforeground=[("readonly", FG)])
+            self.option_add("*TCombobox*Listbox.background", "#3a3f47")
+            self.option_add("*TCombobox*Listbox.foreground", FG)
+            s.configure("Muted.TLabel", foreground=MUTED)
+
+        def _build(self):
+            top = ttk.Frame(self, padding=(12, 10))
+            top.pack(fill="x")
+            ttk.Label(top, text="Port").pack(side="left")
+            self.port_cb = ttk.Combobox(top, width=28, state="readonly")
+            self.port_cb.pack(side="left", padx=(6, 4))
+            ttk.Button(top, text="↻", width=3, command=self.refresh_ports).pack(side="left")
+            ttk.Label(top, text="Bauds").pack(side="left", padx=(14, 0))
+            self.baud_cb = ttk.Combobox(top, width=8, values=BAUDS, state="readonly")
+            self.baud_cb.set(BAUDS[0])
+            self.baud_cb.pack(side="left", padx=6)
+            self.conn_btn = ttk.Button(top, text="Connecter", style="Accent.TButton",
+                                       command=self.toggle_connect)
+            self.conn_btn.pack(side="left", padx=10)
+            self.conn_lbl = ttk.Label(top, text="● déconnecté", style="Muted.TLabel")
+            self.conn_lbl.pack(side="left")
+
+            body = ttk.Frame(self, padding=(12, 0, 12, 8))
+            body.pack(fill="both", expand=True)
+
+            # ---- gauche : les touches, placées comme les gommettes
+            left = ttk.Frame(body)
+            left.pack(side="left", fill="y")
+            ncol = max(len(r) for r in grid)
+            p, gap = self.PAD, 12
+            self.keys = tk.Canvas(left, width=ncol * (p + gap), height=len(grid) * (p + gap), bg=BG,
+                                  highlightthickness=0)
+            self.keys.pack()
+            self.pads = {}
+            for r, row in enumerate(grid):
+                for c, z in enumerate(row):
+                    x, y = c * (p + gap) + 4, r * (p + gap) + 4
+                    rect = self.keys.create_rectangle(x, y, x + p, y + p, fill=IDLE, outline="#555b64",
+                                                      width=2)
+                    name, _ = NOTES[z - 1]
+                    t1 = self.keys.create_text(x + p / 2, y + p / 2 - 14, text=name, fill=FG,
+                                               font=("Segoe UI", 30, "bold"))
+                    t2 = self.keys.create_text(x + p / 2, y + p / 2 + 30, text=f"zone{z}", fill=MUTED,
+                                               font=("Segoe UI", 12))
+                    self.pads[f"zone{z}"] = (rect, t1, t2, z - 1)
+            ttk.Label(left, text="Les touches sont placées comme les gommettes (option --grille).",
+                      style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+            self.last_lbl = ttk.Label(left, text="Tapez sur la table…", font=("Segoe UI", 16, "bold"))
+            self.last_lbl.pack(anchor="w", pady=(14, 2))
+            self.detail_lbl = ttk.Label(left, text="", style="Muted.TLabel", font=("Consolas", 10))
+            self.detail_lbl.pack(anchor="w")
+
+            # ---- droite : historique, compteurs, messages
+            right = ttk.Frame(body, padding=(16, 0, 0, 0))
+            right.pack(side="left", fill="both", expand=True)
+            f = ttk.LabelFrame(right, text=" Les dernières tapes ", padding=10)
+            f.pack(fill="x")
+            ttk.Label(f, text="Carte en mode NANOEDGE (APP_MODE=1), avec votre librairie zone1… / autre.",
+                      style="Muted.TLabel").pack(anchor="w")
+            self.strip = tk.Canvas(f, width=HISTORY * 18, height=40, bg=BG_CELL, highlightthickness=0)
+            self.strip.pack(anchor="w", pady=(8, 2))
+            ttk.Label(f, text="couleur = note jouée · gris = autre · orange = pas reconnue",
+                      style="Muted.TLabel").pack(anchor="w")
+            self.count_lbl = ttk.Label(f, text="", font=("Segoe UI", 12))
+            self.count_lbl.pack(anchor="w", pady=(8, 0))
+            self.update_counts()
+
+            msgs = ttk.LabelFrame(right, text=" Messages de la carte ", padding=8)
+            msgs.pack(fill="both", expand=True, pady=(10, 0))
+            self.log = tk.Text(msgs, height=8, bg=BG_CELL, fg=FG, insertbackground=FG, relief="flat",
+                               font=("Consolas", 10), wrap="word")
+            self.log.pack(fill="both", expand=True)
+            for tag, col in (("err", REC), ("info", ACCENT), ("warn", WARN), ("ok", OKC), ("muted", MUTED)):
+                self.log.tag_configure(tag, foreground=col)
+            self.log.configure(state="disabled")
+
+        # ---- connexion
+        def refresh_ports(self):
+            ports = []
+            if serial is not None:
+                for pt in serial.tools.list_ports.comports():
+                    ports.append(f"{pt.device} — {pt.description}")
+            ports.sort(key=lambda s: ("STLink" not in s and "STM" not in s, s))
+            self.port_cb["values"] = ports
+            if not self.port_cb.get() and ports:
+                self.port_cb.set(ports[0])
+
+        def toggle_connect(self):
+            if self.source:
+                self.disconnect()
+            else:
+                self.connect()
+
+        def connect(self):
+            if demo:
+                self.source = DemoSource(self.q)
+            else:
+                if serial is None:
+                    messagebox.showerror("pyserial manquant", "Installe-le avec :  pip install pyserial")
+                    return
+                sel = self.port_cb.get()
+                if not sel:
+                    messagebox.showwarning("Port", "Aucun port série trouvé. Branche la carte puis clique sur ↻.")
+                    return
+                self.source = SerialSource(sel.split(" — ")[0], int(self.baud_cb.get()), self.q)
+            self.source.start()
+            self.conn_btn.configure(text="Déconnecter")
+
+        def disconnect(self):
+            if self.source:
+                self.source.stop()
+                if self.source.is_alive() and self.source is not threading.current_thread():
+                    self.source.join(timeout=1.5)
+                self.source = None
+            self.conn_btn.configure(text="Connecter")
+            self.conn_lbl.configure(text="● déconnecté", foreground=MUTED)
+
+        # ---- réception
+        def poll(self):
+            try:
+                for _ in range(200):
+                    kind, payload = self.q.get_nowait()
+                    if kind == "line":
+                        line = payload.strip()
+                        if not line or set(line) <= set("= "):
+                            continue
+                        tap = parse_tap(line)
+                        if tap:
+                            self.on_tap(tap, line)
+                        else:
+                            self.add_log(line.lstrip("# ").strip(), "err" if "ERREUR" in line else None)
+                    elif kind == "connected":
+                        self.conn_lbl.configure(text=f"● {payload}", foreground=OKC)
+                        self.add_log(f"Connecté : {payload}", "info")
+                    elif kind == "error":
+                        self.add_log(payload, "err")
+                        self.disconnect()
+            except queue.Empty:
+                pass
+            now = time.monotonic()
+            for z, (rect, t1, t2, k) in self.pads.items():
+                on = self.flash.get(z, 0) > now
+                self.keys.itemconfigure(rect, fill=KEYS[k] if on else IDLE,
+                                        outline="white" if on else "#555b64")
+                self.keys.itemconfigure(t1, fill="#111" if on and k == 2 else FG)
+            self._poll_id = self.after(30, self.poll)
+
+        def on_tap(self, tap, line):
+            self.counts[tap["kind"]] += 1
+            detail = "  ".join(f"{n} {v}%" for n, v in tap["probs"].items())
+            if tap["kind"] == "zone":
+                note = note_for(tap["zone"])
+                if note:
+                    self.flash[tap["zone"]] = time.monotonic() + 0.45
+                    play(note[1])
+                    self.last_lbl.configure(text=f"♪ {note[0]}   {tap['zone']}  {tap['pct']} %", foreground=OKC)
+                    color = KEYS[zone_index(tap["zone"])]
+                else:
+                    self.last_lbl.configure(text=f"{tap['zone']} {tap['pct']} % (pas de note)", foreground=FG)
+                    color = ACCENT
+                self.add_log(line, "ok")
+            elif tap["kind"] == "autre":
+                self.last_lbl.configure(text="autre chose : pas de note", foreground=MUTED)
+                color = "#5f646c"
+                self.add_log(line, "muted")
+            else:
+                z = f"{tap['zone']} {tap['pct']} %" if tap["zone"] else ""
+                self.last_lbl.configure(text=f"? pas reconnue  {z}", foreground=WARN)
+                color = WARN
+                self.add_log(line, "warn")
+            self.detail_lbl.configure(text=detail)
+            self.history = (self.history + [color])[-HISTORY:]
+            self.draw_strip()
+            self.update_counts()
+
+        def draw_strip(self):
+            c = self.strip
+            c.delete("all")
+            off = HISTORY - len(self.history)
+            for i, col in enumerate(self.history):
+                x = (off + i) * 18
+                c.create_rectangle(x + 2, 6, x + 16, 34, fill=col, outline="")
+
+        def update_counts(self):
+            n = self.counts
+            self.count_lbl.configure(text=f"Notes jouées : {n['zone']}   ·   autre : {n['autre']}   ·   "
+                                          f"pas reconnues : {n['doute']}")
+
+        def add_log(self, text, tag=None):
+            self.log.configure(state="normal")
+            self.log.insert("end-1c", text + "\n", tag or ())
+            if int(self.log.index("end-1c").split(".")[0]) > 500:
+                self.log.delete("1.0", "100.0")
+            self.log.see("end")
+            self.log.configure(state="disabled")
+
+        def on_close(self):
+            self.after_cancel(self._poll_id)
+            self.disconnect()
+            self.destroy()
+
+    App().mainloop()
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Console (l'ancien piano, sans fenêtre)                                      #
+# --------------------------------------------------------------------------- #
+def handle(line):
+    hit = parse_line(line)
+    if hit:
+        zone, pct = hit
+        note = note_for(zone)
+        if note:
+            print(f"{zone:8s} {pct:3d} %   ♪ {note[0]}")
+            play(note[1], wait=True)
+        else:
+            print(f"{zone:8s} {pct:3d} %   (pas de note pour cette classe)")
+    elif line.startswith("#") or line.startswith("TAPE"):
+        print(line)
+
+
+def find_port():
+    ports = list(serial.tools.list_ports.comports())
+    st = [p.device for p in ports if "STLink" in (p.description or "").replace("-", "")]
+    return st[0] if st else (ports[0].device if len(ports) == 1 else None)
+
+
+def run_console(port, demo):
+    if demo:
+        print("DÉMO : tapes simulées (Ctrl+C pour arrêter)")
+        try:
+            while True:
+                k = random.randint(1, 5)
+                handle(f"TAPE zone{k} {random.randint(70, 99)}%" if k < 5 else "TAPE - (autre chose)")
+                time.sleep(0.6)
+        except KeyboardInterrupt:
+            return 0
+    if serial is None:
+        print("Il manque pyserial : pip install pyserial")
+        return 1
+    port = port or find_port()
+    if not port:
+        print("Port introuvable : préciser --port (voir --liste)")
+        return 1
+    try:
+        ser = serial.Serial(port, 115200, timeout=0.5)
+    except serial.SerialException as e:
+        print(f"Impossible d'ouvrir {port} : {e}\n(PuTTY ou l'outil de collecte l'utilise peut-être)")
+        return 1
+    print(f"À l'écoute sur {port} : tapez sur la table (Ctrl+C pour arrêter)")
+    try:
+        while True:
+            raw = ser.readline()
+            if raw:
+                handle(raw.decode("ascii", "replace").rstrip())
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        ser.close()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="La table qui écoute : une note par zone tapée")
+    ap.add_argument("--demo", action="store_true", help="sans carte : des tapes au hasard")
+    ap.add_argument("--grille", type=parse_grid, default=None,
+                    help="place des touches comme les gommettes, rangées séparées par des virgules : "
+                         "\"4 1, 3 2\" (défaut : une rangée 1 2 3 4)")
+    ap.add_argument("--console", action="store_true", help="sans fenêtre : une ligne par tape dans le terminal")
+    ap.add_argument("--port", help="console : port série (COM5, /dev/ttyACM0…) ; défaut : le ST-LINK")
+    ap.add_argument("--liste", action="store_true", help="afficher les ports série et quitter")
+    args = ap.parse_args(argv)
+    if args.liste:
+        if serial is None:
+            print("Il manque pyserial : pip install pyserial")
+            return 1
+        for p in serial.tools.list_ports.comports():
+            print(f"{p.device:12s} {p.description}")
+        return 0
+    if args.console:
+        return run_console(args.port, args.demo)
+    return run_gui(args.demo, args.grille)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

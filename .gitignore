@@ -42,4 +42,6 @@ __pycache__/
 
 # Copies de travail des gabarits (my_seat, mes_gestes...) : jamais dans le dépôt
 /my_*/
+# ...sauf notre projet : la table qui écoute (piano)
+!/my_table/
 /mes_*/
