@@ -55,6 +55,25 @@ ZONE_TYPICAL_MG = {"zone1": 1696, "zone2": 1000, "zone3": 1200, "zone4": 1040,
                    "zone5": 1424, "zone6": 1176, "zone7": 928, "zone8": 1344}
 VOL_MIN, VOL_MAX = 1.0, 1.0
 
+# Rattrapage : jouer quand même la zone la plus probable si la carte répond « autre » ou « pas reconnue ».
+# 1 % = dès qu'une zone a un pourcentage. Monter ces seuils (ex. 25 % et 250 mg) si une tasse ou un coude
+# se met à jouer des notes.
+RESCUE_MIN_PCT = 1      # pourcentage minimal de la meilleure zone
+RESCUE_MIN_MG = 0       # force minimale de la tape (mg) ; 0 = pas de condition
+
+
+def rescue_tap(tap):
+    """« autre » / « pas reconnue » -> tape de la zone la plus probable si elle passe les seuils."""
+    if tap["kind"] not in ("autre", "doute"):
+        return tap
+    zones = {n: p for n, p in tap["probs"].items() if n.startswith("zone")}
+    if not zones:
+        return tap
+    best = max(zones, key=zones.get)
+    if zones[best] >= RESCUE_MIN_PCT and (tap.get("force") or 0) >= RESCUE_MIN_MG:
+        return dict(tap, kind="zone", zone=best, pct=zones[best], rescued=True)
+    return tap
+
 
 def volume_for(zone, force_mg):
     """Force de la tape -> volume 0.2..1.0 ; tape normale pour cette zone -> environ 0.7."""
@@ -536,6 +555,7 @@ def run_gui(demo=False, grid=None, sound_msg=""):
             self._poll_id = self.after(10, self.poll)
 
         def on_tap(self, tap, line):
+            tap = rescue_tap(tap)
             self.counts[tap["kind"]] += 1
             detail = "  ".join(f"{n} {v}%" for n, v in tap["probs"].items())
             if tap["kind"] == "zone":
@@ -545,13 +565,15 @@ def run_gui(demo=False, grid=None, sound_msg=""):
                     self.flash[tap["zone"]] = time.monotonic() + 0.45
                     vol = volume_for(tap["zone"], tap["force"])
                     play_zone(k, volume=vol)
+                    extra = "  (rattrapée)" if tap.get("rescued") else ""
                     self.last_lbl.configure(text=f"♪ {label_for(k)}   {tap['zone']}  {tap['pct']} %"
-                                                 f"   F={tap['force']} mg  vol {vol:.0%}", foreground=OKC)
+                                                 f"   F={tap['force']} mg  vol {vol:.0%}{extra}",
+                                            foreground=WARN if extra else OKC)
                     color = KEYS[zone_index(tap["zone"])]
                 else:
                     self.last_lbl.configure(text=f"{tap['zone']} {tap['pct']} % (pas de note)", foreground=FG)
                     color = ACCENT
-                self.add_log(line, "ok")
+                self.add_log(line + ("   -> rattrapée" if tap.get("rescued") else ""), "ok")
             elif tap["kind"] == "autre":
                 self.last_lbl.configure(text="autre chose : pas de note", foreground=MUTED)
                 color = "#5f646c"
