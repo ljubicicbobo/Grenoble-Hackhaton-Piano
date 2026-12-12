@@ -15,7 +15,9 @@
 #include "signal.h"
 #include <string.h>
 
-#define REST_SAMPLES  ((uint16_t)((TAP_REST_MS * IMU_ODR_HZ + 999) / 1000))
+#define REST_SAMPLES_MS  ((uint16_t)((TAP_REST_MS * IMU_ODR_HZ + 999) / 1000))
+/* au moins TAP_PRETRIGGER échantillons calmes : sinon la fenêtre commencerait sans son pré-déclenchement */
+#define REST_SAMPLES  ((REST_SAMPLES_MS < TAP_PRETRIGGER) ? (uint16_t)TAP_PRETRIGGER : REST_SAMPLES_MS)
 
 typedef enum {
     ARMING = 0,      /* attend un moment de calme                    */

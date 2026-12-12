@@ -349,7 +349,7 @@ def run_gui(demo=False, grid=None, sound_msg=""):
             self.refresh_ports()
             if sound_msg:
                 self.add_log(sound_msg, "info")
-            self._poll_id = self.after(30, self.poll)
+            self._poll_id = self.after(10, self.poll)
             self.protocol("WM_DELETE_WINDOW", self.on_close)
             if demo:
                 self.connect()
@@ -512,7 +512,7 @@ def run_gui(demo=False, grid=None, sound_msg=""):
                 self.keys.itemconfigure(rect, fill=KEYS[k] if on else IDLE,
                                         outline="white" if on else "#555b64")
                 self.keys.itemconfigure(t1, fill="#111" if on and k == 2 else FG)
-            self._poll_id = self.after(30, self.poll)
+            self._poll_id = self.after(10, self.poll)
 
         def on_tap(self, tap, line):
             self.counts[tap["kind"]] += 1

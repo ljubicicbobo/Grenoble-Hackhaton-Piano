@@ -58,7 +58,7 @@
 #define TAP_PRETRIGGER     32      /* échantillons gardés AVANT le déclenchement (~19 ms)          */
 #define TAP_TRIGGER_MG     80      /* une tape commence : écart au repos sur un axe au moins (mg)  */
 #define TAP_CALM_MG        25      /* calme : écart sous ce seuil sur les 3 axes...                */
-#define TAP_REST_MS        200     /* ...pendant au moins ce temps, avant d'attendre une tape      */
+#define TAP_REST_MS        30      /* ...pendant au moins ce temps (>= 20 ms pour remplir TAP_PRETRIGGER) ; etait 200 */
 #define TAP_REST_SHIFT     8       /* le repos : moyenne glissante, 1/2^8 par échantillon (~150 ms) */
 
 /* ------------------------------------------------------------------------- */
