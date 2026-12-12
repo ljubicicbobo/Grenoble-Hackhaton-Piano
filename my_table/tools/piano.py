@@ -49,6 +49,21 @@ except ImportError:          # le mode --demo fonctionne sans pyserial
 # Une note par zone, dans l'ordre (zone1 = do…), en Hz. Les classes sont repérées par leur nom.
 NOTES = [("do", 523), ("ré", 587), ("mi", 659), ("fa", 698), ("sol", 784), ("la", 880), ("si", 988),
          ("do'", 1047)]
+
+# Force typique d'une tape normale par zone (médiane des enregistrements, en mg)
+ZONE_TYPICAL_MG = {"zone1": 1696, "zone2": 1000, "zone3": 1200, "zone4": 1040,
+                   "zone5": 1424, "zone6": 1176, "zone7": 928, "zone8": 1344}
+VOL_MIN, VOL_MAX = 1.0, 1.0
+
+
+def volume_for(zone, force_mg):
+    """Force de la tape -> volume 0.2..1.0 ; tape normale pour cette zone -> environ 0.7."""
+    if force_mg is None:
+        return 1.0
+    ratio = force_mg / ZONE_TYPICAL_MG.get(zone, 1000)    # 1.0 = tape normale sur cette zone
+    x = (math.log2(max(ratio, 1e-3)) + 2) / 3             # 1/4 de la normale -> 0 ; 2x -> 1
+    return VOL_MIN + (VOL_MAX - VOL_MIN) * min(1.0, max(0.0, x))
+
 DUREE_MS = 220
 BAUDS = ["115200", "230400", "460800", "921600"]
 HISTORY = 24                 # tapes gardées dans l'historique
@@ -89,14 +104,18 @@ def parse_tap(line):
     if m:
         for name, pct in re.findall(r"(\S+)\s+(\d+)%", m.group(1)):
             probs[name] = int(pct)
+
+    fm = re.search(r"\bF=(\d+)", line)
+    force = int(fm.group(1)) if fm else None
+    
     hit = parse_line(line)
     if hit:
-        return {"kind": "zone", "zone": hit[0], "pct": hit[1], "probs": probs}
+        return {"kind": "zone", "zone": hit[0], "pct": hit[1], "probs": probs, "force": force}
     if line.startswith("TAPE -"):
-        return {"kind": "autre", "zone": None, "pct": probs.get("autre"), "probs": probs}
+        return {"kind": "autre", "zone": None, "pct": probs.get("autre"), "probs": probs, "force": force}
     m = re.match(r"^TAPE \? pas reconnue \((\S+) (\d+)%\)", line)
     return {"kind": "doute", "zone": m.group(1) if m else None, "pct": int(m.group(2)) if m else None,
-            "probs": probs}
+            "probs": probs, "force": force}
 
 
 def zone_index(zone):
@@ -210,14 +229,16 @@ def label_for(k):
     return SOUNDS[k][1] if k in SOUNDS else NOTES[k][0]
 
 
-def play_zone(k, wait=False):
+def play_zone(k, wait=False, volume=1.0):
     """Joue le son de la zone d'index k (votre fichier s'il existe, sinon sa note)."""
     if k in SOUNDS:
         path = SOUNDS[k][0]
         if _mixer is not None:
             try:
                 snd = _sound_cache.get(path) or _sound_cache.setdefault(path, _mixer.Sound(path))
-                snd.play()                              # plusieurs sons peuvent se superposer
+                ch = snd.play()                         # plusieurs sons peuvent se superposer
+                if ch is not None:
+                    ch.set_volume(volume)               # volume de CETTE note seulement                        # plusieurs sons peuvent se superposer
                 if wait:
                     time.sleep(snd.get_length())
                 return
@@ -522,9 +543,10 @@ def run_gui(demo=False, grid=None, sound_msg=""):
                 if note:
                     k = zone_index(tap["zone"])
                     self.flash[tap["zone"]] = time.monotonic() + 0.45
-                    play_zone(k)
-                    self.last_lbl.configure(text=f"♪ {label_for(k)}   {tap['zone']}  {tap['pct']} %",
-                                            foreground=OKC)
+                    vol = volume_for(tap["zone"], tap["force"])
+                    play_zone(k, volume=vol)
+                    self.last_lbl.configure(text=f"♪ {label_for(k)}   {tap['zone']}  {tap['pct']} %"
+                                                 f"   F={tap['force']} mg  vol {vol:.0%}", foreground=OKC)
                     color = KEYS[zone_index(tap["zone"])]
                 else:
                     self.last_lbl.configure(text=f"{tap['zone']} {tap['pct']} % (pas de note)", foreground=FG)

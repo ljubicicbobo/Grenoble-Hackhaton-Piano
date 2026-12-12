@@ -40,6 +40,21 @@ void decision_init(void)
     print_menu();
 }
 
+static uint16_t tap_sig[SIGNAL_LEN];
+
+/* Force de la tape : le plus grand écart au repos (mg) dans la fenêtre. */
+static int32_t tap_peak_mg(void)
+{
+    signal_get(tap_sig);                 /* la fenêtre qui vient d'être classée */
+    int32_t peak = 0;
+    for (int i = 0; i < SIGNAL_LEN; i++) {
+        int32_t d = (int32_t)tap_sig[i] - SIGNAL_VALUE_MAX / 2;   /* 500 = repos */
+        if (d < 0) d = -d;
+        if (d > peak) peak = d;
+    }
+    return peak * SIGNAL_ACC_MG_PER_UNIT;   /* 1 unité = 8 mg */
+}
+
 void decision_on_result(int best, const float *probs, int n)
 {
     if (best < 0) {
@@ -63,6 +78,8 @@ void decision_on_result(int best, const float *probs, int n)
         uart_put_pct(conf);
         blink_until = now_ms + 400u;
     }
+    uart_puts(" F=");
+    uart_put_int(tap_peak_mg());
     uart_puts("   (");
     for (int k = 0; k < n; k++) {
         uart_puts(k ? " " : "");
